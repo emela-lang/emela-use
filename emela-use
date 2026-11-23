@@ -1,0 +1,266 @@
+#!/usr/bin/env bash
+# emela-use: switch ~/.emela/bin/emela between emela releases and builds of any git ref.
+#
+# Every version lives in its own directory, ~/.emela/versions/<name>/emela, and
+# ~/.emela/bin/emela is a symbolic link to one of them. Switching replaces the link, never the
+# binary: overwriting a binary in place keeps its inode, and macOS then kills the new binary on
+# launch because the kernel still holds the old code signature.
+#
+# Builds of a ref come from a clone of its own, ~/.emela/src, which keeps its target directory
+# so that the next build is incremental. The checkout you work in is never touched.
+set -euo pipefail
+
+root="${EMELA_HOME:-$HOME/.emela}"
+bin="$root/bin"
+versions="$root/versions"
+src="$root/src"
+repo="${EMELA_REPO:-emela-lang/emela}"
+
+die() { printf 'emela-use: %s\n' "$*" >&2; exit 1; }
+say() { printf 'emela-use: %s\n' "$*" >&2; }
+
+usage() {
+  cat <<EOF
+usage: emela-use [command]
+
+  (none)            pick a version with fzf (installed ones, origin/main and releases)
+  list              list the installed versions; * marks the one in use
+  release           install the latest release and use it
+  <version>         install that release (0.28.2 or v0.28.2) and use it
+  <ref>             build a branch, tag or commit (main, fix/foo, 3703e5b) and use it
+  <name>            use an installed version as list shows it
+  rm <name>...      remove installed versions
+  help              show this
+
+Environment: EMELA_HOME (default ~/.emela), EMELA_REPO (default emela-lang/emela).
+EOF
+}
+
+# The name of the version ~/.emela/bin/emela links to, or nothing.
+current() {
+  local target
+  target="$(readlink "$bin/emela" 2>/dev/null)" || return 0
+  target="${target%/emela}"
+  printf '%s\n' "${target##*/}"
+}
+
+ensure_src() {
+  if [ ! -d "$src/.git" ]; then
+    say "cloning $repo into $src"
+    git clone --quiet --filter=blob:none "https://github.com/$repo.git" "$src" >&2
+  fi
+}
+
+fetch() {
+  ensure_src
+  git -C "$src" fetch --quiet --tags --force origin >&2 2>/dev/null ||
+    say "could not fetch; using what $src already has"
+}
+
+# The full commit of a ref, looking at origin's branches first.
+resolve() {
+  git -C "$src" rev-parse --verify --quiet "origin/$1^{commit}" ||
+    git -C "$src" rev-parse --verify --quiet "$1^{commit}"
+}
+
+# Writes the commit and the ref a version was made from.
+record() { printf '%s\t%s\n' "$2" "$3" >"$versions/$1/source"; }
+
+# Reads them back as "<commit>\t<ref>"; the commit is empty when it is not known.
+source_of() {
+  if [ -f "$versions/$1/source" ]; then cat "$versions/$1/source"; else printf '\t\n'; fi
+}
+
+link() {
+  mkdir -p "$bin"
+  ln -sfn "../versions/$1/emela" "$bin/emela"
+  say "emela -> $1 ($("$bin/emela" --version))"
+}
+
+# Moves a plain ~/.emela/bin/emela (from install.sh) into versions/, then links it back.
+adopt() {
+  [ -f "$bin/emela" ] && [ ! -L "$bin/emela" ] || return 0
+  local version commit tag name
+  version="$("$bin/emela" --version | awk '{print $2}')" # 0.28.2+9d052d2
+  commit="${version#*+}"
+  [ "$commit" = "$version" ] && commit=""
+  tag="v${version%%+*}"
+  name="adopted-$version"
+  ensure_src
+  local tagged
+  tagged="$(git -C "$src" rev-parse --verify --quiet "$tag^{commit}" || true)"
+  if [ -n "$commit" ] && [ "${tagged#"$commit"}" != "$tagged" ] && [ ! -e "$versions/$tag" ]; then
+    name="$tag"
+  fi
+  mkdir -p "$versions/$name"
+  mv "$bin/emela" "$versions/$name/emela"
+  record "$name" "${tagged:-$commit}" "$tag"
+  say "moved the existing emela to $versions/$name"
+  link "$name"
+}
+
+latest_release() {
+  curl -fsSLI -o /dev/null -w '%{url_effective}' "https://github.com/$repo/releases/latest" |
+    sed -n 's#.*/releases/tag/##p'
+}
+
+use_release() {
+  local tag="$1" dir="$versions/$1"
+  case "$tag" in v*) ;; *) tag="v$tag" dir="$versions/v$1" ;; esac
+  if [ ! -x "$dir/emela" ]; then
+    say "installing $tag"
+    local tmp
+    tmp="$(mktemp -d)"
+    curl -fsSL "https://raw.githubusercontent.com/$repo/main/install.sh" |
+      EMELA_INSTALL_DIR="$tmp" EMELA_VERSION="$tag" EMELA_REPO="$repo" sh >/dev/null
+    mkdir -p "$dir"
+    mv "$tmp/emela" "$dir/emela"
+    rm -rf "$tmp"
+    ensure_src
+    record "$tag" "$(git -C "$src" rev-parse --verify --quiet "$tag^{commit}" || true)" "$tag"
+  fi
+  link "$tag"
+}
+
+use_ref() {
+  local ref="$1" commit name dir
+  fetch
+  commit="$(resolve "$ref")" || die "no branch, tag or commit named '$ref' in $repo"
+  name="$(printf '%s' "$ref" | tr '/' '-')-${commit:0:7}"
+  case "$ref" in "${commit:0:${#ref}}") name="${commit:0:7}" ;; esac
+  dir="$versions/$name"
+  if [ ! -x "$dir/emela" ]; then
+    say "building $ref (${commit:0:7}) in $src"
+    git -C "$src" checkout --quiet --detach "$commit"
+    (cd "$src" && cargo build --release --locked -p emela-cli) >&2
+    mkdir -p "$dir"
+    cp "$src/target/release/emela" "$dir/.emela.$$"
+    mv -f "$dir/.emela.$$" "$dir/emela"
+    record "$name" "$commit" "$ref"
+  fi
+  link "$name"
+}
+
+installed() {
+  local d
+  for d in "$versions"/*/; do
+    [ -x "$d/emela" ] && basename "$d"
+  done 2>/dev/null || true
+}
+
+# One line per installed version: "<name>\t<commit>\t<date>\t<ref>", newest commit first.
+installed_rows() {
+  local name commit ref date
+  for name in $(installed); do
+    IFS=$'\t' read -r commit ref < <(source_of "$name")
+    date=""
+    [ -n "$commit" ] && date="$(git -C "$src" log -1 --format=%cs "$commit" 2>/dev/null || true)"
+    printf '%s\t%s\t%s\t%s\n' "$name" "$commit" "${date:-?}" "$ref"
+  done | sort -t$'\t' -k3,3r
+}
+
+list() {
+  local cur name commit date ref
+  cur="$(current)"
+  installed_rows | while IFS=$'\t' read -r name commit date ref; do
+    printf '%s %-28s %-8s %s\n' "$([ "$name" = "$cur" ] && echo '*' || echo ' ')" \
+      "$name" "${commit:0:7}" "$date"
+  done
+}
+
+# The lines fzf shows: "<action>:<arg>\t<text>". The current version is marked with *.
+candidates() {
+  local cur name commit date ref main tag
+  cur="$(current)"
+  main="$(resolve main || true)"
+  if [ -n "$main" ] && [ ! -x "$versions/main-${main:0:7}/emela" ]; then
+    printf 'ref:main\t  %-28s %-8s %s  \033[33mbuild\033[0m\n' "main-${main:0:7}" "${main:0:7}" \
+      "$(git -C "$src" log -1 --format=%cs "$main")"
+  fi
+  installed_rows | while IFS=$'\t' read -r name commit date ref; do
+    printf 'use:%s\t%s %-28s %-8s %s\n' "$name" \
+      "$([ "$name" = "$cur" ] && printf '\033[32m*\033[0m' || echo ' ')" "$name" "${commit:0:7}" "$date"
+  done
+  git -C "$src" tag -l 'v*' --sort=-v:refname | head -n 20 | while read -r tag; do
+    [ -x "$versions/$tag/emela" ] && continue
+    commit="$(git -C "$src" rev-parse "$tag^{commit}")"
+    printf 'release:%s\t  %-28s %-8s %s  \033[36mdownload\033[0m\n' "$tag" "$tag" "${commit:0:7}" \
+      "$(git -C "$src" log -1 --format=%cs "$commit")"
+  done
+}
+
+# The right pane of fzf: the message of the version's commit, then the commits before it. A
+# release commit says nothing but its tag, so a release shows the commits since the previous one.
+preview() {
+  local key="$1" action="${1%%:*}" arg="${1#*:}" commit ref previous
+  case "$action" in
+    use) IFS=$'\t' read -r commit ref < <(source_of "$arg") ;;
+    ref) commit="$(resolve "$arg" || true)" ref="$arg" ;;
+    release) commit="$(resolve "$arg" || true)" ref="$arg" ;;
+    *) return 0 ;;
+  esac
+  [ -n "$commit" ] || { echo "the commit of $arg is not known"; return 0; }
+  case "$ref" in
+    v[0-9]*)
+      previous="$(git -C "$src" describe --tags --abbrev=0 --match 'v*' "$commit^" 2>/dev/null || true)"
+      printf '\033[1m%s\033[0m  %s\n\n' "$ref" "$(git -C "$src" log -1 --format=%cs "$commit")"
+      git -C "$src" log --color=always --format='%C(yellow)%h%C(reset) %s' \
+        "${previous:+$previous..}$commit" -- | grep -v 'chore: release' || true
+      ;;
+    *)
+      git -C "$src" log -1 --color=always \
+        --format='%C(yellow)%h%C(reset) %C(dim)%cs %an%C(reset)%n%n%B' "$commit"
+      printf '\033[2m%s\033[0m\n' '────────'
+      git -C "$src" log --color=always --format='%C(yellow)%h%C(reset) %s' -n 30 "$commit^" -- \
+        2>/dev/null || true
+      ;;
+  esac
+  : "$key"
+}
+
+pick() {
+  command -v fzf >/dev/null || { list; say "install fzf to pick a version interactively"; return; }
+  fetch
+  local self picked
+  self="$(cd "$(dirname "$0")" && pwd)/$(basename "$0")"
+  picked="$(candidates | fzf --ansi --delimiter=$'\t' --with-nth=2 --layout=reverse \
+    --height=80% --no-sort --header='enter: use  (* in use, build/download: not installed yet)' \
+    --preview="$(printf '%q' "$self") __preview {1}" --preview-window=right,60%,wrap)" || return 0
+  picked="${picked%%$'\t'*}"
+  case "$picked" in
+    use:*) link "${picked#use:}" ;;
+    ref:*) use_ref "${picked#ref:}" ;;
+    release:*) use_release "${picked#release:}" ;;
+  esac
+}
+
+remove() {
+  [ $# -gt 0 ] || die "rm: name the versions to remove (see emela-use list)"
+  local name
+  for name in "$@"; do
+    [ -x "$versions/$name/emela" ] || die "rm: '$name' is not installed"
+    [ "$name" != "$(current)" ] || die "rm: '$name' is in use; switch to another one first"
+    rm -rf "${versions:?}/$name"
+    say "removed $name"
+  done
+}
+
+main() {
+  case "${1:-}" in
+    __preview) preview "$2"; return ;;
+    help | -h | --help) usage; return ;;
+  esac
+  adopt
+  case "${1:-}" in
+    "") pick ;;
+    list | ls) ensure_src; list ;;
+    release) use_release "$(latest_release)" ;;
+    rm) shift; remove "$@" ;;
+    v[0-9]* | [0-9]*.*) use_release "$1" ;;
+    *)
+      if [ -x "$versions/$1/emela" ]; then link "$1"; else use_ref "$1"; fi
+      ;;
+  esac
+}
+
+main "$@"
