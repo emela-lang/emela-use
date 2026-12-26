@@ -75,6 +75,19 @@ link() {
   mkdir -p "$bin"
   ln -sfn "../versions/$1/emela" "$bin/emela"
   say "emela -> $1 ($("$bin/emela" --version))"
+  warn_shadowed
+}
+
+# Warns when the shell would not run ~/.emela/bin/emela, so that a switch has no visible effect:
+# another emela (a mise shim, say) comes first on PATH, or none is on PATH at all.
+warn_shadowed() {
+  local found
+  found="$(type -P emela || true)"
+  if [ -z "$found" ]; then
+    say "warning: emela is not on PATH; add $bin to it"
+  elif [ ! "${found%/*}" -ef "$bin" ]; then
+    say "warning: 'emela' runs $found, not $bin/emela; put $bin before ${found%/*} on PATH"
+  fi
 }
 
 # Moves a plain ~/.emela/bin/emela (from install.sh) into versions/, then links it back.
